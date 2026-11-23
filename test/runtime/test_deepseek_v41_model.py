@@ -986,6 +986,15 @@ def _mix_reference(x, weight, scale, base, eps, hc_eps, iters):
     return pre, post, comb
 
 
+@pytest.mark.parametrize("rows", [0, 4])
+def test_hc_rstd_matches_the_mix_reference_scale(rows):
+    """The model's rstd helper must reproduce the reference row scale exactly."""
+    x = torch.randn(rows, 4, 20480).float().reshape(rows, 4 * 20480)
+    eps = 1e-6
+    expected = torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
+    torch.testing.assert_close(v41._hc_rstd(x, eps), expected, rtol=1e-6, atol=1e-7)
+
+
 @pytest.mark.parametrize(
     "tp_size,can_fuse,fusion_error",
     [(1, False, False), (2, False, False), (2, True, False), (2, True, True)],

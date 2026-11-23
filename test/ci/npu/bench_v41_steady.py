@@ -172,6 +172,29 @@ def runtime_manifest() -> dict:
     }
 
 
+def serving_identity(identity_path: Path | None) -> dict:
+    """Load the serving container's identity recorded by the collector.
+
+    The benchmark process runs on the host, so its own ``runtime_manifest``
+    cannot see the image's packages. Recording the serving process separately
+    keeps both engines' JSON comparable evidence of the same image.
+    """
+    if identity_path is None:
+        return {"status": "not_provided"}
+    root = Path(identity_path)
+    if not root.is_file():
+        return {"status": "missing", "path": str(root)}
+    try:
+        payload = json.loads(root.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {
+            "status": "invalid",
+            "path": str(root),
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    return {"status": "ok", "path": str(root), "identity": payload}
+
+
 def weight_manifest(model_path: Path | None, revision: str | None) -> dict:
     """Hash small checkpoint configs without reading multi-GB weight shards."""
     if model_path is None and revision is None:
@@ -223,6 +246,7 @@ def build_run_manifest(args: argparse.Namespace) -> dict:
         "argv": sys.argv,
         "source": source_manifest(args.source_tree),
         "runtime": runtime_manifest(),
+        "serving": serving_identity(args.serving_identity),
         "weights": weight_manifest(args.model_path, args.weight_revision),
         "server": server_info(args.api, args.server_info_path, args.timeout),
     }
@@ -490,6 +514,11 @@ def main() -> int:
     parser.add_argument("--model-path", type=Path)
     parser.add_argument("--weight-revision")
     parser.add_argument("--server-info-path")
+    parser.add_argument(
+        "--serving-identity",
+        type=Path,
+        help="JSON from collect_v41_runtime_identity.py, recorded inside the container",
+    )
     args = parser.parse_args()
     if (
         min(

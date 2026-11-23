@@ -372,29 +372,31 @@ def _swiglu_clamp_limit(plan: dict, w: torch.nn.Module) -> float | None:
     return value if value > 0.0 else None
 
 
-def expert_row_scales(
-    weight_scale: torch.Tensor, expert_counts: torch.Tensor, rows: int
+def _expert_row_scales_from_group_list(
+    weight_scale: torch.Tensor,
+    group_list: torch.Tensor,
+    rows: int,
+    *,
+    group_list_type: int,
 ) -> torch.Tensor:
-    """Repeat per-expert channel scales across ``rows`` without a host read.
-
-    Rows past ``sum(expert_counts)`` are zero. ``tolist`` / ``sum().item()``
-    would drain the NPU stream once per MoE layer to learn that sum.
-    """
+    """Repeat scales from explicit COUNT (1) or CUMSUM (0) expert geometry."""
+    if group_list_type not in (0, 1):
+        raise ValueError(f"unsupported group_list_type={group_list_type}")
     if rows < 0:
         raise ValueError(f"rows must be non-negative, got {rows}")
-    if expert_counts.ndim != 1:
+    if group_list.ndim != 1:
+        raise ValueError(f"group_list must be rank 1, got {tuple(group_list.shape)}")
+    if weight_scale.shape[0] != group_list.shape[0]:
         raise ValueError(
-            f"expert_counts must be rank 1, got {tuple(expert_counts.shape)}"
-        )
-    if weight_scale.shape[0] != expert_counts.shape[0]:
-        raise ValueError(
-            "weight_scale rows must match expert_counts, "
-            f"got {weight_scale.shape[0]} and {expert_counts.shape[0]}"
+            "weight_scale rows must match group_list, "
+            f"got {weight_scale.shape[0]} and {group_list.shape[0]}"
         )
     channels = weight_scale.shape[-1]
-    if rows == 0 or expert_counts.numel() == 0:
+    if rows == 0 or group_list.numel() == 0:
         return weight_scale.new_empty((rows, channels))
-    ends = expert_counts.to(dtype=torch.int64).cumsum(0)
+    ends = group_list.to(dtype=torch.int64)
+    if group_list_type == 1:
+        ends = ends.cumsum(0)
     starts = torch.cat((ends.new_zeros(1), ends[:-1]), dim=0)
     row = torch.arange(rows, device=ends.device).unsqueeze(1)
     inside = (row >= starts) & (row < ends)
@@ -402,6 +404,15 @@ def expert_row_scales(
     valid = inside.any(dim=1)
     scales = weight_scale.index_select(0, expert)
     return scales * valid.to(dtype=scales.dtype).unsqueeze(1)
+
+
+def expert_row_scales(
+    weight_scale: torch.Tensor, expert_counts: torch.Tensor, rows: int
+) -> torch.Tensor:
+    """Repeat per-expert channel scales from COUNT geometry without host reads."""
+    return _expert_row_scales_from_group_list(
+        weight_scale, expert_counts, rows, group_list_type=1
+    )
 
 
 def _expand_expert_scales(
@@ -427,6 +438,7 @@ def _ascend_int8_dequant_swiglu_quant(
     *,
     quant_scale: torch.Tensor | None,
     limit: float | None,
+    group_list_type: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dequant INT32 gate/up, SwiGLU, and per-token INT8 requant.
 
@@ -440,7 +452,11 @@ def _ascend_int8_dequant_swiglu_quant(
     prefix and leaves the suffix undefined; the clamp path must do the same
     instead of broadcasting expert scales across the whole capacity buffer.
     """
+    if group_list_type not in (0, 1):
+        raise ValueError(f"unsupported group_list_type={group_list_type}")
     if limit is None:
+        if group_list_type != 1:
+            raise ValueError("fused dequant_swiglu_quant requires COUNT geometry")
         return torch_npu.npu_dequant_swiglu_quant(
             hidden_i32,
             weight_scale=weight_scale,
@@ -462,7 +478,14 @@ def _ascend_int8_dequant_swiglu_quant(
     # be read back: sum().item() drains the stream between the two grouped
     # matmuls on every MoE layer.
     if expert_counts.device.type == "cpu":
-        total = int(expert_counts.to(torch.int64).sum())
+        if group_list_type == 0:
+            total = (
+                int(expert_counts[-1].to(torch.int64)) if expert_counts.numel() else 0
+            )
+            counts = torch.diff(expert_counts, prepend=expert_counts.new_zeros(1))
+        else:
+            total = int(expert_counts.to(torch.int64).sum())
+            counts = expert_counts
         if total > tokens:
             raise ValueError(
                 "Ascend W8A8 MoE SwiGLU clamp expert counts exceed the token buffer"
@@ -478,7 +501,7 @@ def _ascend_int8_dequant_swiglu_quant(
                 "Ascend W8A8 MoE SwiGLU clamp activation scales are shorter than "
                 "the live expert rows"
             )
-        row_scale = _expand_expert_scales(weight_scale.float(), expert_counts)
+        row_scale = _expand_expert_scales(weight_scale.float(), counts)
         hidden_live = hidden_i32[:total]
         act_live = act[:total]
     else:
@@ -492,7 +515,9 @@ def _ascend_int8_dequant_swiglu_quant(
             act = torch.nn.functional.pad(act, (0, tokens - act.numel()))
         else:
             act = act[:tokens]
-        row_scale = expert_row_scales(weight_scale.float(), expert_counts, tokens)
+        row_scale = _expert_row_scales_from_group_list(
+            weight_scale.float(), expert_counts, tokens, group_list_type=group_list_type
+        )
         hidden_live = hidden_i32
         act_live = act
     gate_up = (hidden_live.float() * act_live.unsqueeze(-1) * row_scale).to(
@@ -612,6 +637,7 @@ def ascend_int8_precomputed_moe_apply(
         expert_counts,
         quant_scale=getattr(w, "w2_smooth_scale", None),
         limit=_swiglu_clamp_limit(plan, w),
+        group_list_type=1,
     )
     return _ascend_int8_gmm2_finalize(
         hidden, hidden_scale, expert_counts, row_indices, ids, topk_weights, w
@@ -819,6 +845,8 @@ def _ascend_int8_expert_gmm(
     expert_counts: torch.Tensor,
     w: torch.nn.Module,
     plan: dict,
+    *,
+    group_list_type: int,
 ) -> torch.Tensor:
     """Run local INT8 NZ expert GMMs on tokens quantized by MC2 dispatch."""
     if values.numel() == 0:
@@ -831,7 +859,7 @@ def _ascend_int8_expert_gmm(
         split_item=3,
         output_dtype=torch.int32,
         group_type=0,
-        group_list_type=1,
+        group_list_type=group_list_type,
     )[0]
     hidden, hidden_scale = _ascend_int8_dequant_swiglu_quant(
         hidden,
@@ -840,6 +868,7 @@ def _ascend_int8_expert_gmm(
         expert_counts,
         quant_scale=getattr(w, "w2_smooth_scale", None),
         limit=_swiglu_clamp_limit(plan, w),
+        group_list_type=group_list_type,
     )
     return torch_npu.npu_grouped_matmul(
         [hidden],
@@ -851,7 +880,7 @@ def _ascend_int8_expert_gmm(
         split_item=3,
         output_dtype=torch.bfloat16,
         group_type=0,
-        group_list_type=1,
+        group_list_type=group_list_type,
     )[0]
 
 
@@ -950,6 +979,9 @@ def ascend_int8_distributed_precomputed_moe_apply(
             int(w.ep_size),
         )
 
+        # MC2 dispatch and both expert GMMs share CUMSUM geometry. The clamp
+        # path consumes the same prefix sums without adding a layout conversion.
+        group_list_type = 0
         dispatch = torch_npu.npu_moe_distribute_dispatch_v2(
             x=chunk_x,
             expert_ids=physical_ids,
@@ -967,11 +999,16 @@ def ascend_int8_distributed_precomputed_moe_apply(
             copy_expert_num=num_copy_experts,
             quant_mode=2,
             global_bs=global_bs,
-            expert_token_nums_type=1,
+            expert_token_nums_type=group_list_type,
             comm_alg="",
         )
         hidden = _ascend_int8_expert_gmm(
-            dispatch[0], dispatch[1], dispatch[3], chunk, plan
+            dispatch[0],
+            dispatch[1],
+            dispatch[3],
+            chunk,
+            plan,
+            group_list_type=group_list_type,
         )
         outputs.append(
             torch_npu.npu_moe_distribute_combine_v2(

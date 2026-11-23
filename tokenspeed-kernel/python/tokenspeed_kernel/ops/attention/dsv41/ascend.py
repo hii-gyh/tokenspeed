@@ -67,6 +67,9 @@ if current_platform().is_npu:
         npu_sparse_flash_mla,
         npu_sparse_flash_mla_metadata,
     )
+    from tokenspeed_kernel_npu.ops.dsv41_compressor import (
+        compressor_tail_scatter_fused,
+    )
 
     _CAPABILITY = CapabilityRequirement(vendors=frozenset({"ascend"}))
     _FP32_SIG = frozenset({format_signature(x=dense_tensor_format(torch.float32))})
@@ -548,6 +551,8 @@ if current_platform().is_npu:
     )
     def ascend_dsv41_compressor_tail_scatter(content, scores, tail, slots):
         """Ascend leaf: write FP32 projections into the 2-row compressor tail."""
+        if compressor_tail_scatter_fused(content, scores, tail, slots):
+            return
         compressor_tail_scatter_torch(content, scores, tail, slots)
 
     # PIN: Ascend uses torch SPECIALIZED FlatKV codecs; Triton FlatKV stays

@@ -54,6 +54,18 @@ def test_expert_row_scales_match_the_packed_prefix():
     assert torch.equal(full[6:], torch.zeros(4, 6))
 
 
+def test_expert_row_scales_cumsum_matches_count_layout():
+    weight_scale = torch.arange(4 * 6, dtype=torch.float32).view(4, 6)
+    counts = torch.tensor([2, 0, 3, 1], dtype=torch.int64)
+    expected = _moe._expert_row_scales_from_group_list(
+        weight_scale, counts, rows=10, group_list_type=1
+    )
+    observed = _moe._expert_row_scales_from_group_list(
+        weight_scale, counts.cumsum(0), rows=10, group_list_type=0
+    )
+    assert torch.equal(observed, expected)
+
+
 def test_expert_row_scales_empty_rows():
     weight_scale = torch.ones(3, 4)
     counts = torch.zeros(3, dtype=torch.int64)

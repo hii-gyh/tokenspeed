@@ -140,6 +140,7 @@ print(f"[runtime] sparse_mla_metadata={npu_sparse_flash_mla_metadata.__module__}
 print(f"[runtime] sparse_mla_metadata_schema={torch.ops.cann_ops_transformer.sparse_flash_mla_metadata.default._schema}", flush=True)
 PY
 mkdir -p @ENGRAM_DIR@
+export ASCEND_CUSTOM_OPP_PATH=/vllm-workspace/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer
 echo "[serve] topology=@TOPOLOGY@ mode=@EXECUTION_MODE@" 2>&1 | tee /logs/serve.log
 exec /tmp/ts-native/bin/python -m tokenspeed.cli serve @MODEL@ \
   --served-model-name deepseek-v41 --device npu --trust-remote-code --quantization ascend \

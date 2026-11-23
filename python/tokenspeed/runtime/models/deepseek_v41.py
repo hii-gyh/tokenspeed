@@ -216,6 +216,7 @@ from tokenspeed.runtime.multimodal.inputs import (
 )
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
+from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 logger = logging.getLogger(__name__)
@@ -264,6 +265,13 @@ def _sync_fence(name: str) -> None:
 
 
 _ROPE_TABLES = WeakValueDictionary()
+_ROPE_PAIRED_TABLES: dict[tuple, torch.Tensor] = {}
+"""Adjacent-pair tables for the fused Ascend rotary operator.
+
+Kept strongly referenced because they are assigned into entries with no other
+live reference at build time; each entry is a few hundred KB and is reused by
+every layer and every reload with the same table key.
+"""
 
 
 def v41_quantize_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -711,7 +719,7 @@ class DeepseekV41RotaryEmbedding(nn.Module):
 
     def _prepare_cache(self, device: torch.device) -> None:
         if self.cos_sin_cache is None or self.cos_sin_cache.device != device:
-            if torch.cuda.is_current_stream_capturing():
+            if is_current_stream_capturing(device):
                 raise RuntimeError("Warm up V4.1 RoPE before graph capture")
             key = (self._table_key, device)
             table = _ROPE_TABLES.get(key)
@@ -726,14 +734,67 @@ class DeepseekV41RotaryEmbedding(nn.Module):
                         torch.cat((cosine, -sine), dim=-1),
                     )
                 )
+                # Adjacent-pair (interleaved) cosine/sine tables for the fused
+                # CANN operator, which consumes one entry per rotated channel.
                 _ROPE_TABLES[key] = table
             self._shared_table = table
             self.cos_sin_cache, self.inverse_cos_sin_cache = table.unbind(0)
+
+    def _paired_tables(
+        self, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Cosine, sine and negated sine tables, one entry per rotated channel.
+
+        Built once per table key up to the served context window rather than the
+        model's ``max_positions``, whose full table costs gigabytes on the
+        accelerator.
+        """
+        max_len = global_server_args_dict["max_model_len"]
+        if not max_len:
+            raise RuntimeError(
+                "V4.1 RoPE pair tables need the served max_model_len before warm up"
+            )
+        horizon = min(self.max_positions, max_len + 1)
+        key = (self._table_key, device)
+        entry = _ROPE_PAIRED_TABLES.get(key)
+        if entry is None:
+            if is_current_stream_capturing(device):
+                raise RuntimeError("Warm up V4.1 RoPE before graph capture")
+            angles = torch.arange(horizon, device=device, dtype=torch.float32)[
+                :, None
+            ] * self.inv_freq.to(device)
+            cosine, sine = angles.cos(), angles.sin()
+            entry = (
+                cosine.repeat_interleave(2, dim=-1).contiguous(),
+                sine.repeat_interleave(2, dim=-1).contiguous(),
+                (-sine).repeat_interleave(2, dim=-1).contiguous(),
+            )
+            _ROPE_PAIRED_TABLES[key] = entry
+        return entry
+
+    def _apply_paired_rope(
+        self, x: torch.Tensor, positions: torch.Tensor, inverse: bool
+    ) -> torch.Tensor:
+        """Rotate via one fused Ascend operator instead of the complex-math chain."""
+        from tokenspeed_kernel_npu.ops.rotary_embedding import (
+            partial_rotary_mul_inplace,
+        )
+
+        cosine, sine, inverse_sine = self._paired_tables(x.device)
+        return partial_rotary_mul_inplace(
+            x,
+            positions,
+            cosine,
+            inverse_sine if inverse else sine,
+            (x.shape[-1] - self.dim, x.shape[-1]),
+        )
 
     def forward(
         self, x: torch.Tensor, positions: torch.Tensor, inverse: bool
     ) -> torch.Tensor:
         """Rotate only x's trailing RoPE dimensions at absolute token positions."""
+        if getattr(x, "is_npu", False):
+            return self._apply_paired_rope(x.clone(), positions, inverse)
         if not x.is_cuda:
             angles = positions.clamp_min(0).float().unsqueeze(-1) * self.inv_freq
             freqs = torch.polar(torch.ones_like(angles), angles)
@@ -755,6 +816,8 @@ class DeepseekV41RotaryEmbedding(nn.Module):
         self, x: torch.Tensor, positions: torch.Tensor, inverse: bool
     ) -> torch.Tensor:
         """Rotate a fresh projection/output in place; never pass shared latents before index K reads them."""
+        if getattr(x, "is_npu", False):
+            return self._apply_paired_rope(x, positions, inverse)
         if not x.is_cuda:
             return self(x, positions, inverse)
         self._prepare_cache(x.device)
@@ -769,6 +832,15 @@ class DeepseekV41RotaryEmbedding(nn.Module):
         return rope_quantize_fp8_grouped(
             x, positions, self.inverse_cos_sin_cache, groups
         )
+
+
+def _hc_rstd(flat: torch.Tensor, eps: float) -> torch.Tensor:
+    """Row RMS scale ``1/sqrt(mean(flat^2)+eps)``; fused op on NPU, torch elsewhere."""
+    if getattr(flat, "is_npu", False):
+        from tokenspeed_kernel.ops.layernorm import rms_rstd
+
+        return rms_rstd(flat, eps)
+    return torch.rsqrt(flat.square().mean(-1, keepdim=True) + eps)
 
 
 def v41_hc_mixes(
@@ -787,9 +859,7 @@ def v41_hc_mixes(
         return mhc_mixes(x, weight, scale, base, norm_eps, hc_eps, sinkhorn_iters)
     hc = x.shape[-2]
     flat = x.flatten(-2).float()
-    mixes = F.linear(flat, weight.float()) * torch.rsqrt(
-        flat.square().mean(-1, keepdim=True) + norm_eps
-    )
+    mixes = F.linear(flat, weight.float()) * _hc_rstd(flat, norm_eps)
     pre = torch.sigmoid(mixes[..., :hc] * scale[0] + base[:hc]) + hc_eps
     post = 2 * torch.sigmoid(mixes[..., hc : 2 * hc] * scale[1] + base[hc : 2 * hc])
     comb = (

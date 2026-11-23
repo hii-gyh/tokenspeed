@@ -67,9 +67,23 @@ def test_swiglu_clamp_accepts_capacity_padded_token_buffer() -> None:
         counts,
         quant_scale=None,
         limit=10.0,
+        group_list_type=1,
     )
     torch.npu.synchronize()
     assert values.shape == (capacity, channels // 2)
     assert scales.shape == (capacity,)
     assert values.dtype == torch.int8
     assert torch.isfinite(scales[:live]).all()
+
+    cumsum_values, cumsum_scales = _ascend_int8_dequant_swiglu_quant(
+        hidden,
+        weight_scale,
+        activation_scale,
+        counts.cumsum(0),
+        quant_scale=None,
+        limit=10.0,
+        group_list_type=0,
+    )
+    torch.npu.synchronize()
+    assert torch.equal(cumsum_values, values)
+    assert torch.equal(cumsum_scales, scales)

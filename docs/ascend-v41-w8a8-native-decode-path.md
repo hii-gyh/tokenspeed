@@ -10,14 +10,41 @@ expert GEMMs. The best valid five-round bs8 result is `80.638 tok/s` with
 `85.556 ms` TPOT; pre/post request correctness passed.
 
 The production MoE shapes are `96x5120 -> 96x4608 -> 96x2304 -> 96x5120`.
-The earlier `7168/3584` figures do not describe this deployment. The next
-native candidate is grouped-matmul + dequant + clamped SwiGLU + requant fusion,
-but it may only be wired after the current image's API documentation confirms
-its signature, dtype/layout, clamp semantics, and graph-replay behavior.
-`torch_npu.npu_mhc_pre` is not a replacement for `v41_hc_pre(x, pre_mix)`:
-TokenSpeed consumes the previous sublayer's pre-mix, while the stock operator
-has no delayed `pre_mix` input. The rejected expert-scale Triton and
-`repeat_interleave` replacements must not be restored.
+The distributed INT8 MC2 path uses CUMSUM expert-token geometry end to end:
+dispatch and both grouped matmuls consume prefix sums, and the clamp/scale path
+uses the same layout without a conversion kernel. Same-session off/on/off
+validation on 2026-11-21 reduced decode ITL p50 by 1.83 ms and 1.61 ms against
+the two COUNT controls, with correctness passing. Two fresh-server runs measured
+78.708 ms and 79.159 ms; the first cleared the 1 ms gate against both controls,
+while the second improved by 1.058/0.840 ms. The final TS/vLLM graph throughput
+ratios were 0.371x and 0.361x, so overall parity remains open. See
+`outputs/v41-debug/phase4-final-verdict.md`.
+Uniform `global_bs=0` plus
+`mc2_mask` was separately rejected because its first on warmup failed post-run
+correctness; it is not part of the retained path.
+The earlier `7168/3584` figures do not describe this deployment. The Phase 0
+API gate closed the grouped-matmul + dequant + clamped SwiGLU + requant
+candidate: stock `npu_grouped_matmul_swiglu_quant` v1/v2 has no `swiglu_limit`,
+and the clamp-capable `_C_ascend` extension is absent from the serving image.
+The delayed-pre mHC candidate is also closed: `npu_mhc_pre` has no `pre_mix`
+input and lists only Ascend 950, while the required custom HcPre v3/HcPost
+symbols are absent. The rejected expert-scale Triton and `repeat_interleave`
+replacements must not be restored.
+
+MC2 was tested without changing its numerical contract. With no zero/copy/const
+experts, combine does not need `ori_x`; the vLLM reference omits it as well.
+The A2 dispatch/combine v2 contract also explains the longer receive-count
+vector as expert counts plus a communication suffix that must be passed through
+unchanged. The current empty `comm_alg` defaults to hierarchy because neither
+RoCE nor PCIe intra-node selection is set; the old vLLM entry explicitly enables
+RoCE and therefore uses fullmesh. Conditional `ori_x=None` and INT8
+`comm_alg="fullmesh"` were both reverted: the former had unstable serving
+results and no supporting MC2 graph-kernel improvement, while the latter changed
+TPOT by only 0.064ms/step. Phase 1/2/3 therefore retain zero measured gain and
+stop at the Phase 4 investment gate. Driver 25.5.1 satisfies the documented
+version floor. See `outputs/v41-debug/phase0-api-contracts-20261119.md` for the
+contract matrix and `outputs/v41-debug/stage3-mc2-20261119.md` for the A/B and
+pure-decode graph ledgers.
 
 Phase -1 CPU regression also fixed five baseline issues without changing the
 serving algorithm: invalid cache slots now use a non-aliasing safe write address,

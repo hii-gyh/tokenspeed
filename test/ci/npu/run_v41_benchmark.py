@@ -58,6 +58,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--model-path")
     parser.add_argument("--weight-revision")
     parser.add_argument("--server-info-path", default="/get_server_info")
+    parser.add_argument(
+        "--serving-identity",
+        help="identity JSON recorded inside the serving environment",
+    )
     parser.add_argument("--key-path", type=Path, default=DEFAULT_KEY_PATH)
     parser.add_argument("--accept-new-host-key", action="store_true")
     args = parser.parse_args(argv)
@@ -98,6 +102,7 @@ def benchmark_command(args: argparse.Namespace, prompt_tag: str) -> str:
         ("--model-path", args.model_path),
         ("--weight-revision", args.weight_revision),
         ("--server-info-path", args.server_info_path),
+        ("--serving-identity", args.serving_identity),
     ):
         if value is not None:
             options.extend((flag, value))

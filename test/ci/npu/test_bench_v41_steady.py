@@ -30,12 +30,16 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
+import argparse  # noqa: E402
+
 import bench_v41_steady  # noqa: E402
 from bench_v41_steady import (  # noqa: E402
     aggregate_stream_metrics,
+    build_run_manifest,
     post_stream,
     request_prompt,
     runtime_manifest,
+    serving_identity,
     source_manifest,
     stream_metrics,
     weight_manifest,
@@ -286,3 +290,45 @@ def test_weight_manifest_hashes_checkpoint_configs(tmp_path):
         == hashlib.sha256(payload).hexdigest()
     )
     assert manifest["configs"]["generation_config.json"] is None
+
+
+def test_serving_identity_requires_a_recorded_payload(tmp_path):
+    assert serving_identity(None)["status"] == "not_provided"
+    assert serving_identity(tmp_path / "absent.json")["status"] == "missing"
+
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not json", encoding="utf-8")
+    assert serving_identity(broken)["status"] == "invalid"
+
+
+def test_run_manifest_records_the_serving_process_separately(tmp_path):
+    identity = tmp_path / "serving-identity.json"
+    identity.write_text(
+        json.dumps(
+            {
+                "scope": "serving_process",
+                "packages": {"torch": "2.10.0+cpu", "vllm-ascend": "0.19.1"},
+                "loaded_libraries": ["/usr/local/Ascend/cann-9.2.1/lib64/libopapi.so"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    args = argparse.Namespace(
+        source_tree=None,
+        model_path=None,
+        weight_revision=None,
+        api="http://127.0.0.1:1",
+        server_info_path=None,
+        timeout=1.0,
+        serving_identity=identity,
+    )
+
+    manifest = build_run_manifest(args)
+
+    assert manifest["serving"]["status"] == "ok"
+    assert manifest["serving"]["identity"]["packages"]["torch"] == "2.10.0+cpu"
+    assert manifest["serving"]["identity"]["loaded_libraries"] == [
+        "/usr/local/Ascend/cann-9.2.1/lib64/libopapi.so"
+    ]
+    # The benchmark process keeps its own, host-scoped record.
+    assert manifest["runtime"]["scope"] == "benchmark_process"

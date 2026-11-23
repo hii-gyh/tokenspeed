@@ -80,3 +80,24 @@ def test_final_json_rejects_missing_or_non_object_results():
         final_json("request failed\n")
     with pytest.raises(RuntimeError, match="not an object"):
         final_json('[{"ok": true}]\n')
+
+
+def test_benchmark_command_forwards_the_serving_identity_when_given():
+    args = parse_args(
+        [
+            "--host",
+            "192.0.2.10",
+            "--engine",
+            "tokenspeed",
+            "--protocol",
+            "stream",
+            "--topology",
+            "two-node test topology",
+            "--serving-identity",
+            "/root/identity/serving-identity.json",
+        ]
+    )
+
+    command = benchmark_command(args, "test-run")
+
+    assert "--serving-identity /root/identity/serving-identity.json" in command

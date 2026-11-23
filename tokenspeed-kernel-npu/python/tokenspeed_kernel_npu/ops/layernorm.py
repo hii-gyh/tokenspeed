@@ -50,6 +50,27 @@ def rmsnorm(
     return result
 
 
+_ONES_CACHE: dict[tuple[str, torch.dtype, int], torch.Tensor] = {}
+
+
+def _ones_gamma(x: torch.Tensor) -> torch.Tensor:
+    """Cached unit ``gamma`` so the fused rstd stays graph-capture friendly."""
+    key = (str(x.device), x.dtype, int(x.shape[-1]))
+    gamma = _ONES_CACHE.get(key)
+    if gamma is None:
+        gamma = torch.ones(x.shape[-1], dtype=x.dtype, device=x.device)
+        _ONES_CACHE[key] = gamma
+    return gamma
+
+
+def rms_rstd(x: torch.Tensor, eps: float) -> torch.Tensor:
+    """Return the row scale ``1/sqrt(mean(x^2)+eps)`` as FP32 ``[T,1]``."""
+    if x.shape[0] == 0:
+        return torch.ones((0, 1), dtype=torch.float32, device=x.device)
+    _, rstd = torch_npu.npu_rms_norm(x, _ones_gamma(x), epsilon=eps)
+    return rstd
+
+
 def qk_rmsnorm(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -76,4 +97,4 @@ def qk_rmsnorm(
     return q_out, k_out
 
 
-__all__ = ["qk_rmsnorm", "rmsnorm"]
+__all__ = ["qk_rmsnorm", "rms_rstd", "rmsnorm"]

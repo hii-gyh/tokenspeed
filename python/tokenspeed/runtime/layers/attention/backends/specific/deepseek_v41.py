@@ -104,6 +104,12 @@ from tokenspeed.runtime.utils.host_sync import allow_host_sync
 _INDEXER_PARTITION_MIN_QUERIES = 4096
 _INDEXER_PARTITION_MIN_HISTORY = 8192
 
+# Measurement probe (#77): the layer-kind recorder reads its env gate at call
+# time, so a marker file is enough to arm it for the reload warmup (eager)
+# forwards. Never present outside a measurement stage.
+if os.path.exists("/logs/ts_layer_timing"):
+    os.environ.setdefault("TOKENSPEED_LOG_LAYER_KIND_TIMING", "1")
+
 # Debug-only Ascend decode stage timing (synced). Off unless explicitly set.
 _LOG_V41_ATTN = os.environ.get("TOKENSPEED_LOG_V41_ATTN", "").strip() not in (
     "",
