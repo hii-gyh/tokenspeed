@@ -59,6 +59,7 @@ _platform = current_platform()
 
 if _platform.is_npu:
     from tokenspeed_kernel.ops.layernorm.ascend import qk_rmsnorm as _qk_rmsnorm
+    from tokenspeed_kernel.ops.layernorm.ascend import rms_rstd
     from tokenspeed_kernel.ops.layernorm.ascend import rmsnorm as _rmsnorm
 elif _platform.is_amd:
     from tokenspeed_kernel.ops.layernorm.triton import qk_rmsnorm as _qk_rmsnorm
@@ -69,6 +70,13 @@ else:
     )
     from tokenspeed_kernel.ops.layernorm.flashinfer import rmsnorm as _rmsnorm
     from tokenspeed_kernel.ops.layernorm.triton import qk_rmsnorm as _qk_rmsnorm
+
+
+if not _platform.is_npu:
+
+    def rms_rstd(x: torch.Tensor, eps: float) -> torch.Tensor:
+        """Row scale ``1/sqrt(mean(x^2)+eps)`` when no fused rstd op is available."""
+        return torch.rsqrt(x.float().square().mean(-1, keepdim=True) + eps)
 
 
 def rmsnorm(
@@ -328,6 +336,7 @@ __all__ = [
     "nvfp4_copy_supported",
     "qk_rmsnorm",
     "reference_rmsnorm",
+    "rms_rstd",
     "rmsnorm",
     "weightless_qk_rmsnorm",
     "weightless_rmsnorm",

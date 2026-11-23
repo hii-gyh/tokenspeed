@@ -22,9 +22,9 @@
 
 import torch
 from tokenspeed_kernel_npu.ops.layernorm import qk_rmsnorm as _npu_qk_rmsnorm
-from tokenspeed_kernel_npu.ops.layernorm import rmsnorm
+from tokenspeed_kernel_npu.ops.layernorm import rms_rstd, rmsnorm
 
-__all__ = ["qk_rmsnorm", "rmsnorm"]
+__all__ = ["qk_rmsnorm", "rms_rstd", "rmsnorm"]
 
 
 def qk_rmsnorm(
